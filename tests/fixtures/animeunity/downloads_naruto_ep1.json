@@ -1,0 +1,38 @@
+[
+    {
+        "id": 28317,
+        "language": "ita",
+        "renditions": [
+            {
+                "quality": 480,
+                "size": 102929
+            },
+            {
+                "quality": 720,
+                "size": 162139
+            },
+            {
+                "quality": 1080,
+                "size": 289879
+            }
+        ]
+    },
+    {
+        "id": 28546,
+        "language": "jpn",
+        "renditions": [
+            {
+                "quality": 480,
+                "size": 106902
+            },
+            {
+                "quality": 720,
+                "size": 167847
+            },
+            {
+                "quality": 1080,
+                "size": 298347
+            }
+        ]
+    }
+]

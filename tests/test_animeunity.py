@@ -1,23 +1,33 @@
 import asyncio
+import json
 from dataclasses import asdict
+from pathlib import Path
 
 from app.animeunity.provider import AnimeUnityProvider
 from app.animeunity.resolver import resolve_variants
 from app.animeunity.search import _strip_dub_marker, search_titles
 from app.animeunity.titles import get_season_episodes, get_title_details
+from app.config import settings
 from app.models import Variant
+
+FIXTURES = Path(__file__).parent / "fixtures" / "animeunity"
+
+
+def _fixture(name: str):
+    text = (FIXTURES / name).read_text()
+    return json.loads(text) if name.endswith(".json") else text
 
 
 class FakeAnimeUnityClient:
     """Duck-typed stand-in for AnimeUnityClient — the animeunity.* modules only
-    call get_json/get_text/post_json/get_cached/set_cached, never touch HTTP
+    call get_json/get_text/get_cached/set_cached, never touch HTTP
     directly, so tests don't need a real client or network access."""
 
     def __init__(self, *, json_responses: dict | None = None, text_responses: dict | None = None) -> None:
         self._json_responses = json_responses or {}
         self._text_responses = text_responses or {}
         self._cache: dict[str, object] = {}
-        self.post_calls: list[tuple[str, dict]] = []
+        self.get_text_calls: list[tuple[str, dict]] = []
         self.get_json_calls: list[tuple[str, dict]] = []
 
     async def get_json(self, path, *, params=None, headers=None):
@@ -26,12 +36,8 @@ class FakeAnimeUnityClient:
         return response(params) if callable(response) else response
 
     async def get_text(self, path, *, params=None, headers=None):
+        self.get_text_calls.append((path, dict(headers or {})))
         return self._text_responses[path]
-
-    async def post_json(self, path, *, json_body=None, headers=None):
-        self.post_calls.append((path, json_body))
-        response = self._json_responses[path]
-        return response(json_body) if callable(response) else response
 
     def get_cached(self, cache_key, playlist=False):
         return self._cache.get(cache_key)
@@ -44,30 +50,19 @@ def test_search_titles_empty_query_short_circuits() -> None:
     client = FakeAnimeUnityClient()
     titles = asyncio.run(search_titles(client, "   "))
     assert titles == []
-    assert client.post_calls == []
+    assert client.get_json_calls == []
 
 
-def test_search_titles_parses_records() -> None:
-    client = FakeAnimeUnityClient(
-        json_responses={
-            "/livesearch": {
-                "records": [
-                    {"id": 1469, "slug": "naruto", "title": None, "title_eng": "Naruto", "type": "TV", "date": "2002"},
-                    {"missing": "fields"},
-                ]
-            }
-        }
-    )
+def test_search_titles_parses_api_search_fixture() -> None:
+    # Real (trimmed) GET /api/search?q=naruto response from animeunity.cv.
+    client = FakeAnimeUnityClient(json_responses={"/api/search": _fixture("search_naruto.json")})
     titles = asyncio.run(search_titles(client, "naruto"))
-    assert client.post_calls == [("/livesearch", {"title": "naruto"})]
-    assert len(titles) == 1
-    title = titles[0]
-    assert title.sc_id == 1469
-    assert title.slug == "naruto"
-    assert title.name == "Naruto"
-    assert title.sc_type == "TV"
-    assert title.source == "animeunity"
-    assert title.year == 2002
+    assert client.get_json_calls == [("/api/search", {"q": "naruto"})]
+    assert [(t.sc_id, t.slug, t.name, t.sc_type, t.year) for t in titles] == [
+        (1469, "naruto", "Naruto", "tv", 2002),
+        (6923, "naruto-movie-01-la-primavera-nel-paese-della-neve", "Naruto Movie 01: La primavera nel Paese della neve", "movie", 2004),
+    ]
+    assert {t.source for t in titles} == {"animeunity"}
 
 
 def test_search_titles_strips_trailing_year_before_querying() -> None:
@@ -76,11 +71,11 @@ def test_search_titles_strips_trailing_year_before_querying() -> None:
     # for those — it only matches the bare title.
     # Always empty, so every fallback probe (segments/words) also runs and
     # comes back empty — this test only cares what the *first* call sends.
-    client = FakeAnimeUnityClient(json_responses={"/livesearch": {"records": []}})
+    client = FakeAnimeUnityClient(json_responses={"/api/search": {"data": []}})
     for query in ["Lupin III Fuga da Alcatraz 2001", "Lupin III Fuga da Alcatraz (2001)"]:
-        client.post_calls.clear()
+        client.get_json_calls.clear()
         asyncio.run(search_titles(client, query))
-        assert client.post_calls[0] == ("/livesearch", {"title": "Lupin III Fuga da Alcatraz"})
+        assert client.get_json_calls[0] == ("/api/search", {"q": "Lupin III Fuga da Alcatraz"})
 
 
 def test_search_titles_falls_back_to_subtitle_segment() -> None:
@@ -92,18 +87,17 @@ def test_search_titles_falls_back_to_subtitle_segment() -> None:
     match = {
         "id": 6164,
         "slug": "lupin-iii-il-sigillo-di-sangue-la-sirena-delleternita-ita",
-        "title": "Lupin III: Chi no Kokuin - Eien no Mermaid (ITA)",
-        "title_eng": "Lupin III - Il sigillo di sangue: La sirena dell'eternità (ITA)",
+        "title": "Lupin III - Il sigillo di sangue: La sirena dell'eternità (ITA)",
         "type": "OVA",
-        "date": "2011",
+        "year": 2011,
     }
 
-    def respond(body):
-        return {"records": [match] if body["title"] == "Il sigillo di sangue" else []}
+    def respond(params):
+        return {"data": [match] if params["q"] == "Il sigillo di sangue" else []}
 
-    client = FakeAnimeUnityClient(json_responses={"/livesearch": respond})
+    client = FakeAnimeUnityClient(json_responses={"/api/search": respond})
     titles = asyncio.run(search_titles(client, "Lupin III - Il sigillo di sangue, la sirena dell'eternità"))
-    assert [call[1]["title"] for call in client.post_calls][:3] == [
+    assert [call[1]["q"] for call in client.get_json_calls][:3] == [
         "Lupin III - Il sigillo di sangue, la sirena dell'eternità",
         "Lupin III",
         "Il sigillo di sangue",
@@ -120,18 +114,17 @@ def test_search_titles_falls_back_to_distinctive_word() -> None:
     match = {
         "id": 6948,
         "slug": "lupin-iii-return-of-pycal-ita",
-        "title": "Lupin III: Ikiteita Majutsushi (ITA)",
-        "title_eng": "Lupin III: Return of Pycal (ITA)",
+        "title": "Lupin III: Return of Pycal (ITA)",
         "type": "OVA",
-        "date": "2002",
+        "year": 2002,
     }
 
-    def respond(body):
-        return {"records": [match] if body["title"] == "Pycal" else []}
+    def respond(params):
+        return {"data": [match] if params["q"] == "Pycal" else []}
 
-    client = FakeAnimeUnityClient(json_responses={"/livesearch": respond})
+    client = FakeAnimeUnityClient(json_responses={"/api/search": respond})
     titles = asyncio.run(search_titles(client, "Lupin III - Il ritorno di Pycal"))
-    sent = [call[1]["title"] for call in client.post_calls]
+    sent = [call[1]["q"] for call in client.get_json_calls]
     assert sent[0] == "Lupin III - Il ritorno di Pycal"
     assert "Pycal" in sent
     assert len(titles) == 1
@@ -142,17 +135,17 @@ def test_search_titles_merges_fallback_results_across_candidates() -> None:
     # Different fallback candidates can each turn up a different real title;
     # all of them should end up in the merged result set (deduped by id) so
     # Radarr/Sonarr's own matching can pick the right one.
-    record_a = {"id": 1, "slug": "a", "title": None, "title_eng": "Alpha Show", "type": "TV", "date": "2001"}
-    record_b = {"id": 2, "slug": "b", "title": None, "title_eng": "Beta Show", "type": "TV", "date": "2002"}
+    record_a = {"id": 1, "slug": "a", "title": "Alpha Show", "type": "TV", "year": 2001}
+    record_b = {"id": 2, "slug": "b", "title": "Beta Show", "type": "TV", "year": 2002}
 
-    def respond(body):
-        if body["title"] == "Alpha":
-            return {"records": [record_a]}
-        if body["title"] == "Beta":
-            return {"records": [record_b, record_a]}
-        return {"records": []}
+    def respond(params):
+        if params["q"] == "Alpha":
+            return {"data": [record_a]}
+        if params["q"] == "Beta":
+            return {"data": [record_b, record_a]}
+        return {"data": []}
 
-    client = FakeAnimeUnityClient(json_responses={"/livesearch": respond})
+    client = FakeAnimeUnityClient(json_responses={"/api/search": respond})
     titles = asyncio.run(search_titles(client, "Alpha - Beta"))
     assert {t.sc_id for t in titles} == {1, 2}
 
@@ -161,16 +154,16 @@ def test_search_titles_survives_one_failing_fallback_candidate() -> None:
     # Fallback candidates are probed concurrently; one raising (e.g. a
     # transient network error) shouldn't discard results already found from
     # the candidates that did succeed.
-    record = {"id": 2, "slug": "b", "title": None, "title_eng": "Beta Show", "type": "TV", "date": "2002"}
+    record = {"id": 2, "slug": "b", "title": "Beta Show", "type": "TV", "year": 2002}
 
-    def respond(body):
-        if body["title"] == "Alpha":
+    def respond(params):
+        if params["q"] == "Alpha":
             raise RuntimeError("boom")
-        if body["title"] == "Beta":
-            return {"records": [record]}
-        return {"records": []}
+        if params["q"] == "Beta":
+            return {"data": [record]}
+        return {"data": []}
 
-    client = FakeAnimeUnityClient(json_responses={"/livesearch": respond})
+    client = FakeAnimeUnityClient(json_responses={"/api/search": respond})
     titles = asyncio.run(search_titles(client, "Alpha - Beta"))
     assert {t.sc_id for t in titles} == {2}
 
@@ -182,11 +175,11 @@ def test_search_titles_strips_dub_marker_from_title() -> None:
     # Sonarr title matching against the real movie/show title.
     client = FakeAnimeUnityClient(
         json_responses={
-            "/livesearch": {
-                "records": [
-                    {"id": 1, "slug": "your-name", "title_eng": "Your Name", "type": "Movie", "date": "2016"},
-                    {"id": 2, "slug": "your-name-ita", "title_eng": "Your Name (ITA)", "type": "Movie", "date": "2016"},
-                    {"id": 3, "slug": "your-name-sequel-ita", "title_eng": "Your Name Sequel (ita)", "type": "TV", "date": "1999"},
+            "/api/search": {
+                "data": [
+                    {"id": 1, "slug": "your-name", "title": "Your Name", "type": "Movie", "year": 2016},
+                    {"id": 2, "slug": "your-name-ita", "title": "Your Name (ITA)", "type": "Movie", "year": 2016},
+                    {"id": 3, "slug": "your-name-sequel-ita", "title": "Your Name Sequel (ita)", "type": "TV", "year": 1999},
                 ]
             }
         }
@@ -212,16 +205,15 @@ def test_search_titles_drops_matches_with_no_word_overlap() -> None:
     # query but a common filler word (here "vita" = "life" in "Vita da Slime").
     client = FakeAnimeUnityClient(
         json_responses={
-            "/livesearch": {
-                "records": [
-                    {"id": 2021, "slug": "gravitation", "title": None, "title_eng": "Gravitation", "type": "TV", "date": "2000"},
+            "/api/search": {
+                "data": [
+                    {"id": 2021, "slug": "gravitation", "title": "Gravitation", "type": "TV", "year": 2000},
                     {
                         "id": 279,
                         "slug": "that-time-i-got-reincarnated-as-a-slime",
-                        "title": "Tensei shitara Slime Datta Ken",
-                        "title_eng": "That Time I Got Reincarnated as a Slime",
+                        "title": "That Time I Got Reincarnated as a Slime",
                         "type": "TV",
-                        "date": "2018",
+                        "year": 2018,
                     },
                 ]
             }
@@ -239,10 +231,10 @@ def test_search_titles_filters_short_titles_that_are_also_italian_function_words
     # kind of short/generic query — reintroducing the substring-noise bug.
     client = FakeAnimeUnityClient(
         json_responses={
-            "/livesearch": {
-                "records": [
-                    {"id": 1, "slug": "chis-sweet-home", "title_eng": "Chi's Sweet Home", "type": "TV", "date": "2008"},
-                    {"id": 2, "slug": "machikado-mazoku", "title_eng": "Machikado Mazoku", "type": "TV", "date": "2019"},
+            "/api/search": {
+                "data": [
+                    {"id": 1, "slug": "chis-sweet-home", "title": "Chi's Sweet Home", "type": "TV", "year": 2008},
+                    {"id": 2, "slug": "machikado-mazoku", "title": "Machikado Mazoku", "type": "TV", "year": 2019},
                 ]
             }
         }
@@ -261,9 +253,9 @@ def test_search_titles_drops_everything_when_the_sole_match_is_irrelevant() -> N
     # special case would have resurfaced pure noise instead of catching it.
     client = FakeAnimeUnityClient(
         json_responses={
-            "/livesearch": {
-                "records": [
-                    {"id": 1, "slug": "unrelated-title", "title_eng": "Unrelated Title", "type": "TV", "date": "2020"},
+            "/api/search": {
+                "data": [
+                    {"id": 1, "slug": "unrelated-title", "title": "Unrelated Title", "type": "TV", "year": 2020},
                 ]
             }
         }
@@ -272,57 +264,25 @@ def test_search_titles_drops_everything_when_the_sole_match_is_irrelevant() -> N
     assert titles == []
 
 
-def test_get_title_details_caches_payload() -> None:
-    client = FakeAnimeUnityClient(json_responses={"/info_api/1469/naruto": {"episodes_count": 220}})
-    payload = asyncio.run(get_title_details(client, 1469, "naruto"))
-    assert payload == {"episodes_count": 220}
-    assert client.get_cached("animeunity:title:1469:naruto") == {"episodes_count": 220}
+def test_get_title_details_caches_first_episodes_page() -> None:
+    page = _fixture("episodes_naruto_start1.json")
+    client = FakeAnimeUnityClient(json_responses={"/api/anime/1469/episodes": page})
+    assert asyncio.run(get_title_details(client, 1469, "naruto")) == page
+    assert client.get_cached("animeunity:title:1469:naruto") == page
 
 
-def test_get_season_episodes_fetches_full_flat_range_and_casts_string_numbers() -> None:
-    # AnimeUnity has no season concept server-side; get_season_episodes probes
-    # episodes_count then fetches the whole flat range regardless of `season`.
-    client = FakeAnimeUnityClient(
-        json_responses={
-            "/info_api/1469/naruto": {
-                "episodes_count": 2,
-                "episodes": [
-                    {"id": 28546, "anime_id": 1469, "number": "1", "title": "Arriva Naruto"},
-                    {"id": 80045, "anime_id": 1469, "number": "2", "title": "Konohamaru"},
-                ],
-            }
-        }
-    )
+def test_get_season_episodes_pages_with_start_until_total() -> None:
+    # Real (trimmed) /api/anime/1469/episodes pages: the API returns tabs of
+    # 120 episodes (tab_size) out of `total`, selected by ?start=N.
+    pages = {1: _fixture("episodes_naruto_start1.json"), 121: _fixture("episodes_naruto_start121.json")}
+    client = FakeAnimeUnityClient(json_responses={"/api/anime/1469/episodes": lambda params: pages[params["start"]]})
     episodes = asyncio.run(get_season_episodes(client, 1469, "naruto", season=1))
-    assert [e.number for e in episodes] == [1, 2]
-    assert episodes[0].id == 28546
-    assert episodes[0].name == "Arriva Naruto"
-
-
-def test_get_season_episodes_paginates_beyond_120_episode_window() -> None:
-    # Verified live: AnimeUnity's /info_api rejects any single request whose
-    # start_range/end_range window exceeds 120 episodes (a window of 121+
-    # silently returns no episodes_count/episodes). Long-running shows (e.g.
-    # Naruto's 220 episodes) need multiple chunked requests.
-    total = 220
-
-    def make_episode(number: int) -> dict:
-        return {"id": 1000 + number, "number": str(number), "title": f"Episode {number}"}
-
-    def fake_response(params: dict) -> dict:
-        start, end = params["start_range"], params["end_range"]
-        assert end - start + 1 <= 120, "must never request a window larger than 120"
-        return {"episodes_count": total, "episodes": [make_episode(n) for n in range(start, end + 1)]}
-
-    client = FakeAnimeUnityClient(json_responses={"/info_api/1469/naruto": fake_response})
-    episodes = asyncio.run(get_season_episodes(client, 1469, "naruto", season=1))
-    assert [e.number for e in episodes] == list(range(1, total + 1))
-    # One probe call (start_range=1,end_range=1) plus two 120-episode windows.
-    assert len(client.get_json_calls) == 3
+    assert [call[1] for call in client.get_json_calls] == [{"start": 1}, {"start": 121}]
+    assert [(e.id, e.number) for e in episodes] == [(24782, 1), (24783, 2), (24902, 121), (24903, 122)]
 
 
 def test_get_season_episodes_returns_empty_when_no_episodes() -> None:
-    client = FakeAnimeUnityClient(json_responses={"/info_api/1/x": {"episodes_count": 0}})
+    client = FakeAnimeUnityClient(json_responses={"/api/anime/1/episodes": {"episodes": [], "start": 1, "tab_size": 120, "total": 0}})
     episodes = asyncio.run(get_season_episodes(client, 1, "x", season=1))
     assert episodes == []
 
@@ -346,31 +306,35 @@ def test_resolve_variants_uses_cache(monkeypatch) -> None:
     assert variants == [cached_variant]
 
 
-def test_resolve_variants_fetches_embed_and_delegates_to_vixcloud(monkeypatch) -> None:
+def test_resolve_variants_resolves_every_video_of_the_episode(monkeypatch) -> None:
+    # /api/episodes/{id}/downloads lists one video per language; each video's
+    # page (/anime/{id}-{slug}/{video}) carries the signed vixcloud embedUrl
+    # in its Inertia data-page props. vixcloud's playlists carry muxed audio
+    # with no language tag, so the language must come from the API.
+    page = _fixture("episode_page_naruto_28546.html")
+    embed_url = "https://vixcloud.cc/embed/223701?token=27d7ca8d7b7ebb64e05daae5c2a8483e&expires=1801688400&canPlayFHD=1&skin=animeunity2"
     client = FakeAnimeUnityClient(
-        text_responses={
-            "/embed-url/28546": "https://vixcloud.co/embed/223701?token=abc&expires=123&canPlayFHD=1\n",
-            "https://vixcloud.co/embed/223701?token=abc&expires=123&canPlayFHD=1": "<html>embed</html>",
-        }
+        json_responses={"/api/episodes/24782/downloads": _fixture("downloads_naruto_ep1.json")},
+        text_responses={"/anime/1469-naruto/28317": page, "/anime/1469-naruto/28546": page, embed_url: "<html>embed</html>"},
     )
-    expected = [Variant(resolution=1080, bandwidth=2000, url="https://vixcloud.co/playlist.m3u8")]
 
     async def fake_resolve_from_embed(passed_client, *, embed_html, embed_url):
-        assert passed_client is client
         assert embed_html == "<html>embed</html>"
-        assert embed_url == "https://vixcloud.co/embed/223701?token=abc&expires=123&canPlayFHD=1"
-        return expected
+        return [Variant(resolution=1080, bandwidth=2000, url=embed_url)]
 
     monkeypatch.setattr("app.animeunity.resolver.resolve_variants_from_embed", fake_resolve_from_embed)
-    variants = asyncio.run(resolve_variants(client, id=1469, slug="naruto", season=None, episode_id=28546))
-    assert variants == expected
-    assert client.get_cached("animeunity:playlist:1469:naruto:0:28546", playlist=True) is not None
+    monkeypatch.setattr(settings, "animeunity_base_url", "https://www.animeunity.so")
+    variants = asyncio.run(resolve_variants(client, id=1469, slug="naruto", season=None, episode_id=24782))
+    assert [(v.audio, v.url) for v in variants] == [("ITA", embed_url), ("JPN", embed_url)]
+    # vixcloud.cc answers 403 to an embed request without an AnimeUnity Referer.
+    assert (embed_url, {"Referer": "https://www.animeunity.so/"}) in client.get_text_calls
+    assert client.get_cached("animeunity:playlist:1469:naruto:0:24782", playlist=True) is not None
 
 
 def test_animeunity_provider_delegates_to_module_functions() -> None:
     client = FakeAnimeUnityClient(
         json_responses={
-            "/livesearch": {"records": [{"id": 1, "slug": "naruto", "title_eng": "Naruto", "type": "TV"}]},
+            "/api/search": {"data": [{"id": 1, "slug": "naruto", "title": "Naruto", "type": "tv"}]},
         }
     )
     provider = AnimeUnityProvider(client)

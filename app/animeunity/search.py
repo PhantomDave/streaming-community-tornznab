@@ -106,8 +106,10 @@ def _fallback_candidates(query: str) -> list[str]:
 
 
 async def _livesearch(client: AnimeUnityClient, title: str) -> list[dict]:
-    payload = await client.post_json("/livesearch", json_body={"title": title})
-    records = payload.get("records", []) if isinstance(payload, dict) else []
+    # GET /api/search?q= (Laravel/Inertia site, 2026): first page of 20 is
+    # plenty — the old /livesearch capped results at 8.
+    payload = await client.get_json("/api/search", params={"q": title})
+    records = payload.get("data", []) if isinstance(payload, dict) else []
     return [record for record in records if isinstance(record, dict)]
 
 
@@ -180,13 +182,13 @@ async def search_titles(client: AnimeUnityClient, query: str) -> list[Title]:
             continue
         au_id = item.get("id")
         slug = item.get("slug")
-        name = item.get("title_eng") or item.get("title")
-        au_type = item.get("type") or "TV"
+        name = item.get("title")
+        au_type = item.get("type") or "tv"
         if not isinstance(au_id, int) or not isinstance(slug, str) or not isinstance(name, str):
             continue
         name = _strip_dub_marker(name)
         titles.append(
-            Title(sc_id=au_id, slug=slug, name=name, sc_type=au_type, source="animeunity", year=_extract_year(item), tmdb_id=None)
+            Title(sc_id=au_id, slug=slug, name=name, sc_type=au_type, source="animeunity", year=item.get("year") if isinstance(item.get("year"), int) else None, tmdb_id=None)
         )
     query_words = _significant_words(search_query)
     relevant: list[Title] = []
@@ -215,9 +217,3 @@ async def search_titles(client: AnimeUnityClient, query: str) -> list[Title]:
     logger.info("AnimeUnity search %r matched %d title(s)", query, len(relevant))
     return relevant
 
-
-def _extract_year(item: dict) -> int | None:
-    date_field = item.get("date")
-    if isinstance(date_field, str) and len(date_field) >= 4 and date_field[:4].isdigit():
-        return int(date_field[:4])
-    return None

@@ -1,0 +1,56 @@
+{
+ "data": [
+  {
+   "id": 1469,
+   "slug": "naruto",
+   "title": "Naruto",
+   "title_ja": null,
+   "title_it": null,
+   "type": "tv",
+   "season": "fall",
+   "year": 2002,
+   "total_episodes": 220,
+   "variants": [
+    {
+     "language": "ita",
+     "status": "completed",
+     "airing_day": "undefined",
+     "episodes_count": 220
+    },
+    {
+     "language": "jpn",
+     "status": "completed",
+     "airing_day": "undefined",
+     "episodes_count": 220
+    }
+   ]
+  },
+  {
+   "id": 6923,
+   "slug": "naruto-movie-01-la-primavera-nel-paese-della-neve",
+   "title": "Naruto Movie 01: La primavera nel Paese della neve",
+   "title_ja": "Naruto Movie 1: Dai Katsugeki!! Yuki Hime Ninpouchou Dattebayo!",
+   "title_it": "Naruto the Movie 1: Ninja Clash in the Land of Snow",
+   "type": "movie",
+   "season": "summer",
+   "year": 2004,
+   "total_episodes": 1,
+   "variants": [
+    {
+     "language": "ita",
+     "status": "completed",
+     "airing_day": "undefined",
+     "episodes_count": 1
+    },
+    {
+     "language": "jpn",
+     "status": "completed",
+     "airing_day": "undefined",
+     "episodes_count": 1
+    }
+   ]
+  }
+ ],
+ "count": 23,
+ "hasMore": true
+}

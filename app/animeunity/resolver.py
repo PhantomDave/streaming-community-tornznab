@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import html
+import json
 import logging
-from dataclasses import asdict
+import re
+from dataclasses import asdict, replace
 
 from app.animeunity.client import AnimeUnityClient
 from app.config import settings
@@ -9,6 +12,10 @@ from app.models import Variant
 from app.vixcloud import resolve_variants_from_embed
 
 logger = logging.getLogger(__name__)
+
+# Inertia page object of /anime/{id}-{slug}/{video}; props.embedUrl is the
+# signed vixcloud embed for that video.
+_DATA_PAGE_PATTERN = re.compile(r'data-page="([^"]+)"')
 
 
 async def resolve_variants(
@@ -28,10 +35,18 @@ async def resolve_variants(
         return []
 
     logger.info("Resolving stream for animeunity id=%s slug=%s episode_id=%s", id, slug, episode_id)
-    embed_url = (await client.get_text(f"/embed-url/{episode_id}")).strip()
-    embed_html = await client.get_text(embed_url)
-
-    variants = await resolve_variants_from_embed(client, embed_html=embed_html, embed_url=embed_url)
+    # One video per language (ita dub / jpn sub) — this API, not the
+    # playlist, is the only place the language is recorded: vixcloud muxes
+    # the audio with no LANGUAGE tag, so both would otherwise read as ITA.
+    videos = await client.get_json(f"/api/episodes/{episode_id}/downloads")
+    variants: list[Variant] = []
+    for video in videos:
+        page = await client.get_text(f"/anime/{id}-{slug}/{video['id']}")
+        embed_url = json.loads(html.unescape(_DATA_PAGE_PATTERN.search(page).group(1)))["props"]["embedUrl"]
+        # vixcloud.cc answers 403 to an embed request without this Referer.
+        embed_html = await client.get_text(embed_url, headers={"Referer": settings.animeunity_base_url.rstrip("/") + "/"})
+        found = await resolve_variants_from_embed(client, embed_html=embed_html, embed_url=embed_url)
+        variants.extend(replace(variant, audio=video["language"].upper()) for variant in found)
     logger.info(
         "Resolved %d variant(s) for animeunity id=%s slug=%s: %s",
         len(variants),
