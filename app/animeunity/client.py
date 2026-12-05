@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from typing import Any
 from urllib.parse import urlparse
 
@@ -12,8 +11,6 @@ from app.config import Settings
 from app.db import Database
 
 logger = logging.getLogger(__name__)
-
-_CSRF_META_PATTERN = re.compile(r'<meta name="csrf-token" content="([^"]+)"')
 
 
 class AnimeUnityClient:
@@ -26,8 +23,6 @@ class AnimeUnityClient:
             headers={"User-Agent": settings.user_agent},
             follow_redirects=True,
         )
-        self._csrf_token: str | None = None
-        self._csrf_lock = asyncio.Lock()
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -35,21 +30,17 @@ class AnimeUnityClient:
     async def ping(self) -> None:
         if not self._settings.animeunity_base_url:
             raise RuntimeError("ANIMEUNITY_BASE_URL is not configured")
-        response = await self._client.get("/")
-        response.raise_for_status()
-        # Same check _ensure_csrf relies on: without the token every
-        # /livesearch call fails, so a page lacking it is as good as down.
-        if not _CSRF_META_PATTERN.search(response.text):
-            raise RuntimeError("AnimeUnity homepage did not include a csrf-token meta tag")
+        # Exercise the same JSON API search uses: a 200 that isn't the API
+        # (parked domain, error page) is as good as down.
+        payload = await self.get_json("/api/search", params={"q": "a"})
+        if not isinstance(payload, dict) or "data" not in payload:
+            raise RuntimeError("AnimeUnity /api/search response did not include \"data\"")
 
     async def get_json(self, path: str, *, params: dict[str, Any] | None = None, headers: dict[str, str] | None = None) -> Any:
         return await self._request("GET", path, mode="json", params=params, headers=headers)
 
     async def get_text(self, path: str, *, params: dict[str, Any] | None = None, headers: dict[str, str] | None = None) -> str:
         return await self._request("GET", path, mode="text", params=params, headers=headers)
-
-    async def post_json(self, path: str, *, json_body: Any = None, headers: dict[str, str] | None = None) -> Any:
-        return await self._request("POST", path, mode="json", json_body=json_body, headers=headers)
 
     def _is_same_origin(self, path: str) -> bool:
         # A relative path (no netloc) always targets our own base_url. An
@@ -60,19 +51,6 @@ class AnimeUnityClient:
             return True
         return netloc == urlparse(self._settings.animeunity_base_url or "").netloc
 
-    async def _ensure_csrf(self) -> None:
-        if self._csrf_token:
-            return
-        async with self._csrf_lock:
-            if self._csrf_token:
-                return
-            response = await self._client.get("/")
-            response.raise_for_status()
-            match = _CSRF_META_PATTERN.search(response.text)
-            if not match:
-                raise RuntimeError("AnimeUnity did not return a csrf-token meta tag")
-            self._csrf_token = match.group(1)
-
     async def _request(
         self,
         method: str,
@@ -80,40 +58,31 @@ class AnimeUnityClient:
         *,
         mode: str,
         params: dict[str, Any] | None = None,
-        json_body: Any = None,
         headers: dict[str, str] | None = None,
     ) -> Any:
         if not self._settings.animeunity_base_url:
             raise RuntimeError("ANIMEUNITY_BASE_URL is not configured")
         same_origin = self._is_same_origin(path)
-        if same_origin:
-            await self._ensure_csrf()
         retries = max(self._settings.max_retries, 0) + 1
         last_exc: Exception | None = None
         for attempt in range(1, retries + 1):
             try:
                 merged_headers = dict(headers or {})
                 if same_origin:
-                    # CSRF/XHR/JSON headers are only meaningful for AnimeUnity's
-                    # own API — resolve_variants also uses this client to fetch
+                    # XHR/JSON headers are only meaningful for AnimeUnity's own
+                    # API — resolve_variants also uses this client to fetch
                     # cross-domain vixcloud/CDN URLs, which must not receive them.
                     merged_headers = {
-                        "X-CSRF-TOKEN": self._csrf_token or "",
                         "X-Requested-With": "XMLHttpRequest",
                         "Accept": "application/json",
                         **merged_headers,
                     }
                 logger.debug("AnimeUnity request %s %s attempt=%d/%d", method, path, attempt, retries)
-                response = await self._client.request(method, path, params=params, json=json_body, headers=merged_headers)
+                response = await self._client.request(method, path, params=params, headers=merged_headers)
                 if response.status_code == 403 and self._settings.flaresolverr_url:
                     logger.warning("AnimeUnity request %s got 403, attempting FlareSolverr challenge", path)
                     await self._solve_with_flaresolverr(str(response.request.url))
-                    if same_origin:
-                        # A fresh cookie jar invalidates the previously scraped token.
-                        self._csrf_token = None
-                        await self._ensure_csrf()
-                        merged_headers["X-CSRF-TOKEN"] = self._csrf_token or ""
-                    response = await self._client.request(method, path, params=params, json=json_body, headers=merged_headers)
+                    response = await self._client.request(method, path, params=params, headers=merged_headers)
                 response.raise_for_status()
                 logger.debug("AnimeUnity request %s %s -> %d", method, path, response.status_code)
                 return response.json() if mode == "json" else response.text
