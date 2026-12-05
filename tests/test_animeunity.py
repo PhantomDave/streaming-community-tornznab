@@ -1,5 +1,6 @@
 import asyncio
 import json
+import xml.etree.ElementTree as ET
 from dataclasses import asdict
 from pathlib import Path
 
@@ -342,3 +343,46 @@ def test_animeunity_provider_delegates_to_module_functions() -> None:
     titles = asyncio.run(provider.search_titles("naruto"))
     assert len(titles) == 1
     assert titles[0].source == "animeunity"
+
+
+def test_tvsearch_builds_episodic_release_for_multi_episode_ova(monkeypatch, tmp_path) -> None:
+    # Real /api/search?q=flcl record (trimmed): AnimeUnity types FLCL as
+    # "ova" with 6 episodes. Anything but "movie" is episodic, so tvsearch
+    # S01E01 must yield an episode release under TV/Anime, not be dropped.
+    from fastapi.testclient import TestClient
+
+    from app.db import Database
+    from app.deps import get_db, get_provider_registry
+    from app.main import app
+    from app.provider import ProviderRegistry
+
+    embed_url = "https://vixcloud.cc/embed/223701?token=27d7ca8d7b7ebb64e05daae5c2a8483e&expires=1801688400&canPlayFHD=1&skin=animeunity2"
+    client = FakeAnimeUnityClient(
+        json_responses={
+            "/api/search": {"data": [{"id": 6239, "slug": "flcl", "title": "FLCL", "type": "ova", "year": 2000, "total_episodes": 6}]},
+            "/api/anime/6239/episodes": {"episodes": [{"id": 70001, "number": "1"}], "start": 1, "tab_size": 120, "total": 6},
+            "/api/episodes/70001/downloads": [{"id": 80001, "language": "jpn"}],
+        },
+        text_responses={"/anime/6239-flcl/80001": _fixture("episode_page_naruto_28546.html"), embed_url: "<html>embed</html>"},
+    )
+
+    async def fake_resolve_from_embed(passed_client, *, embed_html, embed_url):
+        return [Variant(resolution=1080, bandwidth=4_500_000, url="https://vixcloud.cc/playlist/1.m3u8", codecs="avc1.640028")]
+
+    monkeypatch.setattr("app.animeunity.resolver.resolve_variants_from_embed", fake_resolve_from_embed)
+    monkeypatch.setattr(settings, "animeunity_base_url", "https://animeunity.cv")
+    app.dependency_overrides[get_db] = lambda: Database(str(tmp_path / "torznab.db"))
+    app.dependency_overrides[get_provider_registry] = lambda: ProviderRegistry({"animeunity": AnimeUnityProvider(client)})
+    try:
+        with TestClient(app) as http:
+            response = http.get(
+                "/torznab/api",
+                params={"t": "tvsearch", "q": "FLCL", "season": 1, "ep": 1, "apikey": settings.torznab_api_key},
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    items = ET.fromstring(response.text).findall("./channel/item")
+    assert [item.findtext("title") for item in items] == ["FLCL.S01E01.1080p.WEB-DL.H264.SUB-ITA-SC"]
+    category = items[0].find("{http://torznab.com/schemas/2015/feed}attr[@name='category']")
+    assert category.get("value") == "5070"

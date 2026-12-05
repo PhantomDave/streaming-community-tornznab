@@ -183,7 +183,9 @@ async def search_titles(client: AnimeUnityClient, query: str) -> list[Title]:
         au_id = item.get("id")
         slug = item.get("slug")
         name = item.get("title")
-        au_type = item.get("type") or "tv"
+        # The rest of the app speaks SC's binary tv/movie: AnimeUnity's
+        # ova/ona/special/... are episodic (e.g. FLCL, "ova", 6 episodes).
+        au_type = "movie" if item.get("type") == "movie" else "tv"
         if not isinstance(au_id, int) or not isinstance(slug, str) or not isinstance(name, str):
             continue
         name = _strip_dub_marker(name)
