@@ -212,7 +212,7 @@ async def _build_releases(
             # Unlike SC, AnimeUnity has no direct-by-id embed endpoint: even a
             # movie is modeled there as a single-episode entry, and
             # resolve_variants needs that episode's id to hit
-            # /embed-url/{episode_id}. Season is irrelevant for this lookup —
+            # /api/episodes/{episode_id}/downloads. Season is irrelevant for this lookup —
             # get_season_episodes ignores it for AnimeUnity — so just fetch
             # episode 1.
             episodes = await _safe_episodes(provider, title.sc_id, title.slug, 1)
