@@ -44,6 +44,10 @@ _PERMANENT_FAILURE_SIGNALS = (
     "drm protected",
 )
 
+# ffmpeg's HLS demuxer warning when it gives up on a segment and moves on:
+# the download still "succeeds" but the file has a hole in it.
+_SKIPPED_SEGMENT_SIGNAL = "failed too many times, skipping"
+
 logger = logging.getLogger(__name__)
 
 
@@ -120,6 +124,7 @@ async def run_download_job(
         output_lines: list[str] = []
         buffer = b""
         lines_seen = 0
+        skipped_segments = 0
         poll_interval = min(settings.download_progress_poll_interval, settings.download_stall_timeout)
         while True:
             try:
@@ -138,6 +143,9 @@ async def run_download_job(
                     if not line:
                         continue
                     output_lines.append(line)
+                    if _SKIPPED_SEGMENT_SIGNAL in line:
+                        skipped_segments += 1
+                        logger.warning("Job id=%s: %s", job.id, line)
                     if len(output_lines) > 50:
                         output_lines.pop(0)
 
@@ -235,6 +243,19 @@ async def run_download_job(
     if final_path is None:
         logger.error("Job id=%s: yt-dlp exited 0 but no output file was found at %s", job.id, output_path)
         db.record_job_failure(job.id, error="Download finished but no output file was found", error_kind="permanent")
+        return
+
+    if skipped_segments:
+        logger.error(
+            "Job id=%s: ffmpeg skipped %d HLS segment(s), discarding incomplete file %s",
+            job.id, skipped_segments, final_path,
+        )
+        final_path.unlink(missing_ok=True)
+        db.record_job_failure(
+            job.id,
+            error=f"{skipped_segments} HLS segment(s) could not be downloaded",
+            error_kind="transient",
+        )
         return
 
     logger.info("Job id=%s: download completed, final file at %s", job.id, final_path)

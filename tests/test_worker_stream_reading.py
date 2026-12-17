@@ -254,3 +254,59 @@ async def _run_missing_output_test(tmp_path) -> None:
     # now surface this as a permanent error instead.
     assert final.state == "error"
     assert final.error_kind == "permanent"
+
+
+def _write_fake_ytdlp_skipped_segment(tmp_path: Path) -> Path:
+    # Mimics ffmpeg's HLS demuxer giving up on a segment: it logs a warning,
+    # carries on, and yt-dlp still exits 0 with a file that has a hole in it.
+    script = tmp_path / "fake_ytdlp_skip.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import sys
+            from pathlib import Path
+
+            sys.stdout.write("Duration: 00:00:10.00, start: 0.0, bitrate: N/A\\n")
+            sys.stdout.write("[hls @ 0x55d] Failed to open segment 653 of playlist 0\\n")
+            sys.stdout.write("[hls @ 0x55d] Segment 653 of playlist 0 failed too many times, skipping\\n")
+            sys.stdout.write("frame=1 fps=1 time=00:00:10.00 bitrate=1kbits/s\\n")
+            sys.stdout.flush()
+            output_arg = sys.argv[sys.argv.index("-o") + 1]
+            Path(output_arg.replace("%(ext)s", "mkv")).write_text("fake video data")
+            sys.exit(0)
+            """
+        ).strip()
+        + "\n"
+    )
+    launcher = tmp_path / "fake_ytdlp_skip"
+    launcher.write_text(f"#!/usr/bin/env python3\n{script.read_text()}")
+    launcher.chmod(launcher.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+    return launcher
+
+
+def test_skipped_hls_segment_fails_job_as_transient(tmp_path) -> None:
+    asyncio.run(_run_skipped_segment_test(tmp_path))
+
+
+async def _run_skipped_segment_test(tmp_path) -> None:
+    db_dir = tmp_path / "db"
+    db_dir.mkdir()
+    settings = Settings(
+        download_path=str(tmp_path / "downloads"),
+        db_path=str(db_dir / "sctorznab.db"),
+        ytdlp_path=str(_write_fake_ytdlp_skipped_segment(tmp_path)),
+        download_stall_timeout=5.0,
+    )
+    db = Database(settings.db_path)
+    release = _release()
+    db.upsert_release(release)
+    output = tmp_path / "downloads" / "radarr" / release.release_name / f"{release.release_name}.mkv"
+    job = db.create_job("job-1", release.infohash, "radarr", str(output.parent.parent), str(output))
+
+    await run_download_job(settings, db, job, release)
+
+    final = db.get_job(job.id)
+    assert final is not None
+    assert final.state == "error"
+    assert final.error_kind == "transient"
+    assert not output.exists()

@@ -48,6 +48,11 @@ def build_ytdlp_command(settings: Settings, release: Release, output_path: Path)
         # ffmpeg's periodic progress stats are independent of -loglevel and
         # keep working unchanged.
         command += ["-v", "--downloader-args", "ffmpeg:-loglevel verbose"]
+    # AES-128 HLS is delegated to ffmpeg, whose HLS demuxer skips a segment
+    # after its first failed open by default (seg_max_retry=0), leaving a
+    # timestamp hole that plays back as audio/video desync. Retry instead;
+    # anything still skipped fails the job in the worker.
+    command += ["--downloader-args", "ffmpeg_i:-seg_max_retry 10"]
     # --ffmpeg-location must be an existing file/directory path; a bare command
     # name like the "ffmpeg" default isn't resolved against PATH by yt-dlp
     # itself, so only pass it once resolved to an absolute path, and otherwise
