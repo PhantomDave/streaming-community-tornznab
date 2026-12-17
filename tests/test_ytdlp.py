@@ -80,7 +80,21 @@ def test_build_ytdlp_command_omits_verbose_flags_when_disabled(tmp_path) -> None
     command = build_ytdlp_command(settings, release, output_path)
 
     assert "-v" not in command
-    assert "--downloader-args" not in command
+    assert "ffmpeg:-loglevel verbose" not in command
+
+
+def test_build_ytdlp_command_retries_failed_hls_segments(tmp_path) -> None:
+    # ffmpeg's HLS demuxer (used for AES-128 streams) skips a segment on the
+    # first failure by default, leaving a timestamp gap that players render
+    # as audio/video desync. Retry it before giving up.
+    settings = Settings(FFMPEG_PATH="ffmpeg-does-not-exist-anywhere", VERBOSE_DOWNLOADS=False)
+    release = _release()
+    output_path = tmp_path / "Dune.2021.1080p.WEB-DL.H264.ITA-SC.mkv"
+
+    command = build_ytdlp_command(settings, release, output_path)
+
+    assert "ffmpeg_i:-seg_max_retry 10" in command
+    assert command[command.index("ffmpeg_i:-seg_max_retry 10") - 1] == "--downloader-args"
 
 
 def test_build_ytdlp_command_includes_concurrent_fragments(tmp_path) -> None:
